@@ -23,6 +23,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from openai import BadRequestError, OpenAI
 
@@ -109,6 +110,7 @@ class GLMZaiExtractProvider(Provider):
         self._user_instruction: str = self.base_config.get("user_instruction", DEFAULT_USER_INSTRUCTION)
         self._temperature: float = float(self.base_config.get("temperature", 0))
         self._reasoning_effort: str | None = self.base_config.get("reasoning_effort")
+        self._capture_response: bool = self.base_config.get("capture_response", False)
         self._max_cost_usd: float | None = self.base_config.get("max_cost_usd")
         self._api_timeout_s: float = float(
             self.base_config.get("api_timeout_s", self.base_config.get("timeout_s", EXTRACT_HARD_TIMEOUT_S))
@@ -191,7 +193,13 @@ class GLMZaiExtractProvider(Provider):
             f"{self._user_instruction}"
         )
 
-    def _call_api(self, schema: dict[str, Any], source_path: Path) -> dict[str, Any]:
+    def _call_api(
+        self,
+        schema: dict[str, Any],
+        source_path: Path,
+        *,
+        request: InferenceRequest | None = None,
+    ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "model": self._model,
             "temperature": self._temperature,
@@ -212,6 +220,12 @@ class GLMZaiExtractProvider(Provider):
         if self._reasoning_effort:
             kwargs["reasoning_effort"] = self._reasoning_effort
         kwargs.update(self._extra_request_kwargs())
+
+        artifact_path = None
+        if self._capture_response and request is not None and request.artifact_dir is not None:
+            directory = Path(request.artifact_dir) / "model_responses"
+            directory.mkdir(parents=True, exist_ok=True)
+            artifact_path = directory / f"{uuid4().hex}.response.json"
 
         budget = execution_budget()
         kwargs["timeout"] = min(self._api_timeout_s, budget.remaining())
@@ -237,6 +251,19 @@ class GLMZaiExtractProvider(Provider):
             component_id=f"{self.provider_name}/{response_id}" if response_id is not None else None,
         )
         with preserve_cost_on_error({**accounting, USAGE: usage}):
+            if artifact_path is not None and request is not None:
+                # Persist the unnormalized payload before rejecting truncated or invalid JSON.
+                artifact = {
+                    "example_id": request.example_id,
+                    "response": response.model_dump(mode="json", exclude_unset=True),
+                }
+                temporary = artifact_path.with_suffix(".tmp")
+                try:
+                    temporary.write_text(json.dumps(artifact, ensure_ascii=False), encoding="utf-8")
+                    temporary.replace(artifact_path)
+                except OSError as exc:
+                    raise ProviderPermanentError(f"Could not save model response to {artifact_path}: {exc}") from exc
+
             choice = response.choices[0]
             label = self._vendor_label()
             if getattr(choice, "finish_reason", None) == "length":
@@ -336,7 +363,7 @@ class GLMZaiExtractProvider(Provider):
         schema = self._prepare_schema(effective_schema)
 
         try:
-            raw_output = self._call_api(schema, file_path)
+            raw_output = self._call_api(schema, file_path, request=request)
         except (ProviderPermanentError, ProviderTransientError, ProviderConfigError):
             raise
         except Exception as e:
@@ -451,8 +478,14 @@ class GLMDeepInfraExtractProvider(GLMZaiExtractProvider):
             blocks.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}})
         return blocks
 
-    def _call_api(self, schema: dict[str, Any], source_path: Path) -> dict[str, Any]:
-        result = super()._call_api(schema, source_path)
+    def _call_api(
+        self,
+        schema: dict[str, Any],
+        source_path: Path,
+        *,
+        request: InferenceRequest | None = None,
+    ) -> dict[str, Any]:
+        result = super()._call_api(schema, source_path, request=request)
         result["_config"].update(
             {
                 "provider": "glm_deepinfra",
